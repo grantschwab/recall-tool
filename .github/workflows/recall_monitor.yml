@@ -2,11 +2,10 @@ name: Recall Monitor
 
 on:
   schedule:
-    # Targets 6AM, 9AM, noon, 3PM, 6PM Eastern. GitHub cron is UTC-only, so both
-    # the EDT (UTC-4) and EST (UTC-5) hours are listed; the gate step below
-    # skips whichever set doesn't match the current Eastern hour.
-    # :03 and :33 so that if GitHub drops one trigger the other still covers the slot.
-    - cron: "3,33 10,11,13,14,16,17,19,20,22,23 * * *"
+    # GitHub runs scheduled jobs late and drops many of them, so trigger often.
+    # The steps below check NHTSA only once per slot (6, 9, 12, 15, 18 Eastern);
+    # a late trigger still covers the most recent slot.
+    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
     inputs:
       force:
@@ -16,7 +15,7 @@ on:
 
 concurrency:
   group: recall-monitor
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -26,14 +25,32 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Eastern-time gate
+      - name: Find latest Eastern-time slot
+        id: slot
+        run: |
+          python3 - >> "$GITHUB_OUTPUT" <<'EOF'
+          from datetime import datetime, timedelta
+          from zoneinfo import ZoneInfo
+          t = datetime.now(ZoneInfo("America/New_York")) - timedelta(hours=6)
+          # Shifted back 6h, so the slots 6,9,12,15,18 become 0,3,6,9,12.
+          print(f"id={t:%Y-%m-%d}-{min(t.hour // 3 * 3, 12) + 6:02d}")
+          EOF
+
+      - name: Has this slot been checked?
+        id: done
+        uses: actions/cache/restore@v4
+        with:
+          path: slot_done
+          key: recall-slot-${{ steps.slot.outputs.id }}
+          lookup-only: true
+
+      - name: Gate
         id: gate
         run: |
-          H=$(TZ=America/New_York date +%H)
-          if [ "${{ github.event_name }}" != "schedule" ] || [[ " 06 09 12 15 18 " == *" $H "* ]]; then
+          if [ "${{ github.event_name }}" != "schedule" ] || [ "${{ steps.done.outputs.cache-hit }}" != "true" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
-            echo "Eastern hour $H is not a scheduled check time; skipping."
+            echo "Slot ${{ steps.slot.outputs.id }} already checked; skipping."
             echo "run=false" >> "$GITHUB_OUTPUT"
           fi
 
@@ -87,3 +104,14 @@ jobs:
             echo "Retry $i..." && sleep $((i * 3))
           done
           echo "::error::Failed to push CSV update after 3 retries" && exit 1
+
+      # Saved only if everything above succeeded, so a failed check is retried.
+      - name: Mark slot checked
+        if: steps.gate.outputs.run == 'true'
+        run: echo "${{ steps.slot.outputs.id }}" > slot_done
+
+      - if: steps.gate.outputs.run == 'true' && steps.done.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: slot_done
+          key: recall-slot-${{ steps.slot.outputs.id }}
